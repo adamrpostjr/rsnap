@@ -215,6 +215,22 @@ pub struct OverlayApp {
     /// One egui texture per monitor, updated in place from `frozen` rather
     /// than recreated every show.
     textures: Vec<Option<egui::TextureHandle>>,
+    /// Texture handles that are no longer wanted but must not be dropped yet.
+    ///
+    /// `egui::Painter` records draws by `TextureId` while the handle that
+    /// keeps the texture alive lives in one of the fields above. Dropping a
+    /// handle queues the texture to be freed, so dropping one *after*
+    /// something has already painted with its id — which is exactly what
+    /// `finish_capture` does to the annotation textures, mid-`ui()`, from a
+    /// toolbar click — can leave the renderer resolving an id whose GPU
+    /// texture is gone. That surfaces as a hard `wgpu` validation panic
+    /// ("Texture with 'egui_texid_Managed(N)' label is invalid"), which with
+    /// no console attached is a silent crash.
+    ///
+    /// So unwanted handles come here instead and are released from
+    /// `logic()` only while the overlay is hidden and idle, by which point
+    /// no paint list anywhere can still reference them.
+    retired_textures: Vec<egui::TextureHandle>,
     /// Physical pixel placement has been asserted via raw SetWindowPos at least
     /// once since the window became visible.
     placed_since_shown: bool,
@@ -353,6 +369,7 @@ impl OverlayApp {
             recording_captures: None,
             frozen: vec![None; monitor_count],
             textures: (0..monitor_count).map(|_| None).collect(),
+            retired_textures: Vec::new(),
             placed_since_shown: false,
             visible: false,
             closing_frames_remaining: 0,
@@ -431,8 +448,10 @@ impl OverlayApp {
         let layout = DisplayLayout::enumerate();
         if layout.monitors.len() != self.layout.monitors.len() {
             // Monitor count changed, so the per-monitor texture slots no
-            // longer line up by index. Drop them and let the upload below
+            // longer line up by index. Retire them (see `retired_textures`
+            // for why they can't just be dropped) and let the upload below
             // build fresh ones.
+            self.retired_textures.extend(self.textures.drain(..).flatten());
             self.textures = (0..layout.monitors.len()).map(|_| None).collect();
         }
         self.frozen = vec![None; layout.monitors.len()];
@@ -570,7 +589,8 @@ impl OverlayApp {
     /// `Config::undo_history_limit` — see the comment below.
     fn push_annotation(&mut self, ann: Annotation) {
         self.annotations.truncate(self.undo_index);
-        self.annotation_textures.truncate(self.undo_index);
+        self.retired_textures
+            .extend(self.annotation_textures.drain(self.undo_index..).flatten());
         self.annotations.push(ann);
         self.annotation_textures.push(None);
         self.undo_index += 1;
@@ -584,7 +604,8 @@ impl OverlayApp {
         if limit > 0 && self.annotations.len() > limit {
             let excess = self.annotations.len() - limit;
             self.annotations.drain(0..excess);
-            self.annotation_textures.drain(0..excess);
+            self.retired_textures
+                .extend(self.annotation_textures.drain(0..excess).flatten());
             self.undo_index -= excess;
         }
     }
@@ -595,7 +616,11 @@ impl OverlayApp {
     /// drawn on.
     fn clear_annotations(&mut self) {
         self.annotations.clear();
-        self.annotation_textures.clear();
+        // Retired rather than dropped: this runs from `finish_capture`, which
+        // is called mid-`ui()` by a toolbar click, *after* `paint_annotations`
+        // has already recorded draws against these ids this frame. See
+        // `retired_textures`.
+        self.retired_textures.extend(self.annotation_textures.drain(..).flatten());
         self.undo_index = 0;
     }
 
@@ -611,7 +636,12 @@ impl OverlayApp {
             .rposition(|a| a.hit_test(pos, 6.0))
         {
             self.annotations.remove(idx);
-            self.annotation_textures.remove(idx);
+            // Erase happens on pointer-release inside `ui()`, after this
+            // annotation has already been painted this frame — retire, don't
+            // drop. See `retired_textures`.
+            if let Some(tex) = self.annotation_textures.remove(idx) {
+                self.retired_textures.push(tex);
+            }
             self.undo_index -= 1;
         }
     }
@@ -686,6 +716,15 @@ impl eframe::App for OverlayApp {
         // Belt-and-suspenders: never let egui/winit auto-detect scaling rescale
         // our physical-pixel coordinate space.
         ctx.set_pixels_per_point(1.0);
+
+        // Release textures retired since the last pass, but only with the
+        // overlay hidden and no close countdown in flight — i.e. at a point
+        // where `ui()` has been returning early and no paint list can still
+        // reference them. Doing it here, at the top of the pass and before
+        // anything paints, is what makes it safe. See `retired_textures`.
+        if !self.visible && self.closing_frames_remaining == 0 && !self.retired_textures.is_empty() {
+            self.retired_textures.clear();
+        }
 
         // --- Tray/hotkey event draining ---
 
@@ -810,7 +849,11 @@ impl eframe::App for OverlayApp {
             || self.closing_frames_remaining > 0
             || self.pending_show
             || !self.pins.is_empty()
-            || self.settings_draft.is_some();
+            || self.settings_draft.is_some()
+            // One more pass so the release at the top of this function
+            // actually runs, rather than leaving retired textures held until
+            // whenever the next capture happens to wake us.
+            || !self.retired_textures.is_empty();
         if needs_frames {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -2065,7 +2108,12 @@ impl OverlayApp {
             }
         }
         for i in closed.into_iter().rev() {
-            self.pins.remove(i);
+            // The pin's own viewport painted with this texture's id moments
+            // ago in this same pass, so the handle is retired rather than
+            // dropped here. See `retired_textures`.
+            if let Some(tex) = self.pins.remove(i).texture {
+                self.retired_textures.push(tex);
+            }
         }
     }
 
