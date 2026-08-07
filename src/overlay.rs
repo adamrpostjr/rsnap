@@ -1158,6 +1158,43 @@ impl eframe::App for OverlayApp {
             }
         }
 
+        // --- Scroll wheel adjusts stroke width ---
+
+        // Only while a tool is actually selected: with no tool, the wheel has
+        // nothing meaningful to change, and silently moving a hidden setting
+        // would be worse than doing nothing. The toolbar's own drag-value
+        // reflects the change, so this needs no separate feedback.
+        if self.tool.is_some() {
+            let notches = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                            // A wheel notch is one line; a precision
+                            // trackpad reports pixels, so scale those down to
+                            // roughly one step per notch-equivalent.
+                            egui::MouseWheelUnit::Point => delta.y / 50.0,
+                            egui::MouseWheelUnit::Line => delta.y,
+                            egui::MouseWheelUnit::Page => delta.y,
+                        }),
+                        _ => None,
+                    })
+                    .sum::<f32>()
+            });
+            if notches != 0.0 {
+                // Same bounds as the toolbar's drag-value, and rounded so
+                // repeated trackpad deltas can't drift the value onto
+                // something like 4.700001.
+                self.stroke_width = ((self.stroke_width + notches) * 10.0).round() / 10.0;
+                self.stroke_width = self.stroke_width.clamp(1.0, 24.0);
+                // The live preview for Blur/Invert/Magic Erase is cached
+                // against the rect it was computed for, not the width, so it
+                // has to be invalidated explicitly or the on-screen preview
+                // keeps showing the old radius until the drag moves.
+                self.shape_preview_rect = None;
+            }
+        }
+
         // --- Gesture state machine (press/hold/release) ---
 
         // The single interact zone driving both selection and markup. Once a
@@ -2194,6 +2231,16 @@ impl OverlayApp {
                             {
                                 want_close = true;
                             }
+                            // Nested left-to-right so the version sits at the
+                            // far left of the remaining space rather than
+                            // butting up against Cancel.
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                        .weak()
+                                        .small(),
+                                );
+                            });
                         });
                     });
 
