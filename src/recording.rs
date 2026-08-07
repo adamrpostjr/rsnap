@@ -1,7 +1,10 @@
 //! Screen recording: feeds live per-monitor frames into `windows-capture`'s
-//! Media Foundation encoder. Video-only — audio is explicitly out of scope;
-//! reuses the same persistent per-monitor WGC sessions the still-capture
-//! path already keeps warm, rather than starting a separate capture session.
+//! Media Foundation encoder. Video-only — audio is explicitly out of scope.
+//!
+//! Unlike a still capture (which pulls a single frame on demand), a recording
+//! needs a continuous frame source, so `overlay.rs` starts a set of streaming
+//! WGC sessions when a recording starts and drops them when it stops; this
+//! samples whatever those last delivered. See `capture`'s module doc.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

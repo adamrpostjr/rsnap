@@ -5,13 +5,18 @@
 //! - [`spawn_tray_icon`] puts the tray icon, its context menu, and the global
 //!   capture hotkey on their own dedicated thread (see that function's doc
 //!   for why it can't share the winit/eframe thread).
-//! - [`capture::start_all`] starts one persistent Windows Graphics Capture
-//!   session per monitor at startup, so the first hotkey press doesn't pay
-//!   session-start latency.
 //! - The rest of `main` builds a single full-virtual-desktop, borderless,
 //!   always-invisible-until-shown [`eframe`] window and hands it to
 //!   [`overlay::OverlayApp`], which owns everything from region-select
 //!   through annotation, clipboard/save output, and recording.
+//!
+//! Idle behavior is a deliberate part of the design. Between captures the
+//! only thing running is the tray thread blocked in `GetMessageW`: no capture
+//! sessions, no repaints, no polling of the display configuration. All of
+//! that work happens inside `OverlayApp::begin_capture`, on the trigger. The
+//! cost of that is that the tray thread has to explicitly wake the UI thread
+//! (which is parked in `ControlFlow::Wait`) when something arrives — hence
+//! the `waker` threaded through `spawn_tray_icon`.
 #![windows_subsystem = "windows"]
 
 mod annotate;
@@ -26,9 +31,12 @@ mod recording;
 mod recording_border;
 mod win32;
 
+use std::sync::{Arc, OnceLock};
+
+use crossbeam_channel::Receiver;
 use eframe::egui;
 use tray_icon::TrayIconBuilder;
-use tray_icon::menu::{Menu, MenuId, MenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
@@ -75,11 +83,34 @@ fn hotkey_modifiers(hotkey: &HotkeyConfig) -> HOT_KEY_MODIFIERS {
 /// or the popup would hang/lag instead of closing. Putting the tray on its
 /// own thread with a plain `GetMessage`/`DispatchMessage` loop gives
 /// `TrackPopupMenu` a thread winit never touches. The resulting `MenuEvent`s
-/// still arrive via `tray_icon::menu::MenuEvent`'s global channel, which is
-/// thread-agnostic, so the main thread's polling code is unchanged.
-fn spawn_tray_icon(hotkey: HotkeyConfig) -> (MenuId, MenuId, MenuId, MenuId, crossbeam_channel::Receiver<()>) {
+/// still arrive via `tray_icon::menu::MenuEvent`, but through an explicit
+/// handler rather than its global channel — see below.
+///
+/// `waker` is the UI thread's [`egui::Context`], filled in once
+/// `eframe::run_native` has constructed it. Because the UI thread now parks in
+/// `ControlFlow::Wait` while idle rather than repainting on a timer, nothing
+/// would ever notice a hotkey or menu click without an explicit
+/// `request_repaint` from this thread. It's `None` only during the brief
+/// startup window before the window exists, when there's nothing to wake.
+fn spawn_tray_icon(
+    hotkey: HotkeyConfig,
+    waker: Arc<OnceLock<egui::Context>>,
+) -> (MenuId, MenuId, MenuId, MenuId, crossbeam_channel::Receiver<()>, Receiver<MenuEvent>) {
     let (id_tx, id_rx) = std::sync::mpsc::channel::<(MenuId, MenuId, MenuId, MenuId)>();
     let (hotkey_tx, hotkey_rx) = crossbeam_channel::unbounded::<()>();
+    let (menu_tx, menu_rx) = crossbeam_channel::unbounded::<MenuEvent>();
+
+    // `tray-icon`'s default global `MenuEvent` channel has no hook to run
+    // anything on delivery, so a menu click would just sit in it unnoticed
+    // now that the UI thread isn't polling on a timer. Installing our own
+    // handler lets us forward the event *and* wake the UI thread.
+    let menu_waker = waker.clone();
+    MenuEvent::set_event_handler(Some(Box::new(move |event: MenuEvent| {
+        let _ = menu_tx.send(event);
+        if let Some(ctx) = menu_waker.get() {
+            ctx.request_repaint();
+        }
+    })));
 
     std::thread::spawn(move || {
         let menu = Menu::new();
@@ -127,6 +158,9 @@ fn spawn_tray_icon(hotkey: HotkeyConfig) -> (MenuId, MenuId, MenuId, MenuId, cro
                 }
                 if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == CAPTURE_HOTKEY_ID {
                     let _ = hotkey_tx.send(());
+                    if let Some(ctx) = waker.get() {
+                        ctx.request_repaint();
+                    }
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -135,7 +169,7 @@ fn spawn_tray_icon(hotkey: HotkeyConfig) -> (MenuId, MenuId, MenuId, MenuId, cro
     });
 
     let (show_id, stop_recording_id, settings_id, quit_id) = id_rx.recv().expect("tray icon thread failed to start");
-    (show_id, stop_recording_id, settings_id, quit_id, hotkey_rx)
+    (show_id, stop_recording_id, settings_id, quit_id, hotkey_rx, menu_rx)
 }
 
 /// Asserts Per-Monitor-V2 DPI awareness in-process, belt-and-suspenders
@@ -170,13 +204,13 @@ fn main() -> eframe::Result {
     init_dpi_awareness();
 
     let config = config::load();
+    // Only a starting size for the window — every capture re-enumerates the
+    // layout itself, so this going stale is harmless.
     let layout = DisplayLayout::enumerate();
 
-    // Start all per-monitor capture sessions now, once, so they're already
-    // warm by the time the hotkey/tray "show" handler runs.
-    let captures = capture::start_all(&layout.monitors);
-
-    let (show_id, stop_recording_id, settings_id, quit_id, hotkey_events) = spawn_tray_icon(config.hotkey);
+    let waker: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    let (show_id, stop_recording_id, settings_id, quit_id, hotkey_events, menu_events) =
+        spawn_tray_icon(config.hotkey, waker.clone());
 
     let vd = layout.virtual_desktop;
     // Deliberately NOT setting `.with_always_on_top()` here: an always-on-top
@@ -225,10 +259,13 @@ fn main() -> eframe::Result {
         "rsnap-overlay",
         native_options,
         Box::new(move |cc| {
+            // Hand the tray thread the context it needs to wake this one out
+            // of `ControlFlow::Wait` — see `spawn_tray_icon`.
+            let _ = waker.set(cc.egui_ctx.clone());
             let icons = icons::load_all(&cc.egui_ctx, 20);
             Ok(Box::new(OverlayApp::new(
                 layout,
-                captures,
+                menu_events,
                 quit_id,
                 show_id,
                 stop_recording_id,

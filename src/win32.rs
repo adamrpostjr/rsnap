@@ -142,19 +142,29 @@ pub fn place_window(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
 /// queue to whichever thread currently owns the real foreground window, so
 /// Windows treats the two as one input source and allows the handoff, then
 /// detach again immediately after.
+///
+/// That attach is worth avoiding whenever it isn't needed: it couples this
+/// thread to another process's input queue for the duration, so a foreground
+/// app that's hung or busy can stall us here. Skipped entirely when the
+/// current foreground window already belongs to rsnap — same thread (the
+/// overlay itself) or merely the same process (a pin or the Settings window
+/// on another viewport thread), in which case there's no foreground lock to
+/// work around in the first place.
 fn force_foreground(hwnd: HWND) {
     unsafe {
         let current_thread = GetCurrentThreadId();
         let foreground = GetForegroundWindow();
+        let mut foreground_pid = 0u32;
         let foreground_thread = if foreground.0.is_null() {
             0
         } else {
-            GetWindowThreadProcessId(foreground, None)
+            GetWindowThreadProcessId(foreground, Some(&mut foreground_pid))
         };
 
-        let attached = foreground_thread != 0 && foreground_thread != current_thread && {
-            AttachThreadInput(current_thread, foreground_thread, true).as_bool()
-        };
+        let ours = foreground_thread == current_thread || foreground_pid == GetCurrentProcessId();
+        let attached = foreground_thread != 0
+            && !ours
+            && { AttachThreadInput(current_thread, foreground_thread, true).as_bool() };
 
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));

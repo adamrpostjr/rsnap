@@ -1,14 +1,17 @@
 //! Monitor enumeration & DPI caching.
 //!
 //! Everything here lives in **physical pixels**, relative to the virtual-desktop
-//! origin (which can be negative). This is enumerated once at startup and cached.
-//! There's no window anywhere in this process set up to receive
-//! `WM_DISPLAYCHANGE` (the overlay's own winit window doesn't hook it, and the
-//! tray thread's hotkey queue is a message-only queue, which never gets it
-//! either), so `overlay.rs`'s `maybe_refresh_display_layout` instead polls
-//! `DisplayLayout::enumerate` + `PartialEq` on a slow (~1s) cadence, well off
-//! the hotkey hot path, and swaps in a fresh layout/capture-session set the
-//! moment it observes a change.
+//! origin (which can be negative).
+//!
+//! [`DisplayLayout::enumerate`] is re-run at the start of every capture (see
+//! `overlay.rs`'s `begin_capture`) rather than cached for the process
+//! lifetime, so there is nothing to keep in sync and no change to detect: a
+//! monitor added, removed, rearranged or rescaled while rsnap is idle is
+//! simply picked up by the next capture. This also sidesteps the fact that
+//! there's no window anywhere in this process set up to receive
+//! `WM_DISPLAYCHANGE` — the overlay's own winit window doesn't hook it, and
+//! the tray thread's hotkey queue is a message-only queue, which never gets
+//! it either.
 
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};

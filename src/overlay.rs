@@ -5,10 +5,12 @@
 //! and screen recording.
 //!
 //! Roughly, in the order a capture happens:
-//! - Showing the overlay snapshots each monitor's already-warm capture
-//!   session (`crate::capture`) into a per-monitor "frozen" buffer and
-//!   uploads it as a texture, so the overlay displays a frozen, pixel-aligned
-//!   copy of the live desktop rather than a live view.
+//! - [`OverlayApp::begin_capture`] re-enumerates the displays, pulls one
+//!   frame per monitor (`crate::capture::grab_all`) into a per-monitor
+//!   "frozen" buffer, uploads each as a texture, then places and reveals the
+//!   window — so the overlay displays a frozen, pixel-aligned copy of the
+//!   desktop rather than a live view. All of the work happens there, on the
+//!   trigger, so that between captures the app can sit completely idle.
 //! - Dragging out a region (clamped to real monitor rects, dead zones
 //!   excluded) selects it; releasing composites that rect out of the frozen
 //!   per-monitor frames (`capture::crop_virtual_desktop`).
@@ -196,16 +198,19 @@ struct PinnedWindow {
 /// and screen recording; there is exactly one instance for the process
 /// lifetime, constructed once in `main` and handed to `eframe::run_native`.
 pub struct OverlayApp {
+    /// The display layout as of the current capture. Re-enumerated at the
+    /// start of every capture (see `begin_capture`) rather than tracked
+    /// continuously, so a monitor being added, removed, rearranged or
+    /// rescaled while rsnap sits idle needs no detection at all — the next
+    /// capture simply reads the current truth.
     layout: DisplayLayout,
-    captures: Vec<MonitorCapture>,
-    /// Earliest time `maybe_refresh_display_layout` should next actually
-    /// re-enumerate monitors — throttles a cheap-but-not-free Win32 poll
-    /// (`EnumDisplayMonitors` + `GetSystemMetrics`) run every `logic()` tick
-    /// rather than reacting to a `WM_DISPLAYCHANGE` message, since nothing in
-    /// this process has a window set up to receive one. See `monitors.rs`.
-    next_layout_check: std::time::Instant,
-    /// Snapshot of each monitor's latest frame, taken at the moment the
-    /// overlay was last shown. Indexed the same as `layout.monitors`.
+    /// Streaming per-monitor capture sessions, alive only while a recording
+    /// is running (a recording needs a continuous frame source; stills don't
+    /// — see `capture`'s module doc). `None` at idle, which is what keeps the
+    /// idle process free of capture threads.
+    recording_captures: Option<Vec<MonitorCapture>>,
+    /// Snapshot of each monitor's frame, taken at the moment the overlay was
+    /// last shown. Indexed the same as `layout.monitors`.
     frozen: Vec<Option<SharedFrame>>,
     /// One egui texture per monitor, updated in place from `frozen` rather
     /// than recreated every show.
@@ -223,6 +228,11 @@ pub struct OverlayApp {
     /// it. Rendering a blank frame or two first means the stale flash is
     /// just a transparent blip instead of last session's screenshot.
     closing_frames_remaining: u8,
+    /// A capture was requested while `closing_frames_remaining` was still
+    /// running, and should start as soon as it finishes. Latching the request
+    /// rather than dropping it is what makes a hotkey press immediately after
+    /// dismissing the previous capture actually work — see `begin_capture`.
+    pending_show: bool,
     drag_start: Option<(i32, i32)>,
     drag_current: Option<(i32, i32)>,
     menu_events: Receiver<MenuEvent>,
@@ -318,13 +328,16 @@ pub struct OverlayApp {
 
 impl OverlayApp {
     /// Builds the app's initial state. Called once, from the `eframe::run_native`
-    /// closure in `main`, after `capture::start_all` has already warmed up
-    /// every monitor's capture session and the tray/hotkey plumbing exists —
-    /// this just wires those together with fresh, empty markup/recording/pin
-    /// state and the loaded `config`.
+    /// closure in `main`, after the tray/hotkey plumbing exists — this just
+    /// wires that together with fresh, empty markup/recording/pin state and
+    /// the loaded `config`.
+    ///
+    /// `layout` is only a starting value for window sizing; every capture
+    /// re-enumerates it, so it doesn't matter if the displays change before
+    /// the first one.
     pub fn new(
         layout: DisplayLayout,
-        captures: Vec<MonitorCapture>,
+        menu_events: Receiver<MenuEvent>,
         quit_menu_id: tray_icon::menu::MenuId,
         show_menu_id: tray_icon::menu::MenuId,
         stop_recording_menu_id: tray_icon::menu::MenuId,
@@ -337,16 +350,16 @@ impl OverlayApp {
         let [r, g, b] = config.default_color;
         Self {
             layout,
-            captures,
-            next_layout_check: std::time::Instant::now() + std::time::Duration::from_secs(1),
+            recording_captures: None,
             frozen: vec![None; monitor_count],
             textures: (0..monitor_count).map(|_| None).collect(),
             placed_since_shown: false,
             visible: false,
             closing_frames_remaining: 0,
+            pending_show: false,
             drag_start: None,
             drag_current: None,
-            menu_events: MenuEvent::receiver().clone(),
+            menu_events,
             quit_menu_id,
             show_menu_id,
             stop_recording_menu_id,
@@ -378,117 +391,88 @@ impl OverlayApp {
         }
     }
 
-    /// Polls (on a throttled ~1s cadence, from `logic()` so it runs whether or
-    /// not the overlay is visible) for a monitor layout change — a monitor
-    /// added/removed/moved/resized, or a DPI change — and swaps in a fresh
-    /// `DisplayLayout` plus a fresh set of per-monitor capture sessions if one
-    /// is found. Without this, `self.layout`/`self.captures` stay permanently
-    /// pinned to whatever was true at process start (there's no
-    /// `WM_DISPLAYCHANGE` hook anywhere in this process — see `monitors.rs`),
-    /// so a real layout change previously left the overlay silently placing,
-    /// clamping, and compositing against stale monitor geometry forever,
-    /// appearing to "freeze" on the old layout until the app was restarted.
+    /// Start a capture: re-enumerate the displays, grab a frame from each
+    /// one, upload them, place the window over the whole virtual desktop and
+    /// reveal it. Shared by the global hotkey and the tray menu's Capture
+    /// item.
     ///
-    /// Skipped entirely while a recording is active: `Recorder` and the
-    /// capture sessions it's sampling from (see `logic()`'s "Recording frame
-    /// sampling" block) are tied to the current `self.layout`/`self.captures`
-    /// for the recording's whole lifetime, and swapping those out from under
-    /// an in-progress recording is out of scope here — the recording simply
-    /// keeps going against the old layout until it's stopped, at which point
-    /// the next poll picks up the change normally.
+    /// Everything expensive happens here rather than continuously in the
+    /// background, which is the core of the app's idle behavior: between
+    /// captures there are no capture sessions, no frame traffic, and nothing
+    /// polling the display configuration. It also makes the whole show
+    /// transition a single atomic step — the window is still parked off-screen
+    /// while the layout is read and the pixels are grabbed, so there's no
+    /// intermediate state where a half-placed window is on screen.
     ///
-    /// If the overlay is mid-capture (visible) when a change is found, that
-    /// capture is cancelled outright (as if the user hit Escape) rather than
-    /// trying to remap an in-progress selection/annotations onto a
-    /// potentially different coordinate space.
-    fn maybe_refresh_display_layout(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let now = std::time::Instant::now();
-        if now < self.next_layout_check {
-            return;
-        }
-        self.next_layout_check = now + std::time::Duration::from_secs(1);
-
-        if self.recording.is_some() {
-            return;
-        }
-
-        let new_layout = DisplayLayout::enumerate();
-        if new_layout == self.layout {
-            return;
-        }
-        crate::logging::log_error(format!(
-            "monitor layout changed ({} monitor(s) now) — re-enumerating and restarting capture sessions",
-            new_layout.monitors.len()
-        ));
-
+    /// Re-enumerating on every capture is also what makes display changes work
+    /// at all. A monitor added, removed, rearranged, or rescaled while rsnap
+    /// sits idle needs no detection: the next capture just reads the current
+    /// truth.
+    fn begin_capture(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.visible {
-            if let Some(hwnd) = self.hwnd(frame) {
-                win32::move_offscreen(hwnd);
-            }
-            self.visible = false;
-            self.closing_frames_remaining = 0;
-            self.drag_start = None;
-            self.drag_current = None;
-            self.gesture = Gesture::None;
-            self.tool = None;
-            self.text_edit = None;
-            self.clear_annotations();
+            // Already up. Deliberately a no-op rather than a restart —
+            // re-triggering used to wipe an in-progress selection and every
+            // annotation on it.
+            return;
+        }
+        if self.closing_frames_remaining > 0 {
+            // The previous capture's blank-frame countdown (see
+            // `closing_frames_remaining`) is still running, and cutting it
+            // short forces a re-placement plus GPU texture re-upload
+            // mid-DWM-transition — visible as a flash, and a plausible
+            // trigger for the occasional hotkey-press crash. Latch the
+            // request instead; `logic()` runs it the moment the countdown
+            // finishes, so nothing is lost.
+            self.pending_show = true;
+            ctx.request_repaint();
+            return;
         }
 
-        // Dropping the old `Vec<MonitorCapture>` here stops each old
-        // session's background capture thread before the new ones start.
-        self.captures = capture::start_all(&new_layout.monitors);
-        self.frozen = vec![None; new_layout.monitors.len()];
-        self.textures = (0..new_layout.monitors.len()).map(|_| None).collect();
-        self.placed_since_shown = false;
-        self.layout = new_layout;
-        ctx.request_repaint();
-    }
+        let layout = DisplayLayout::enumerate();
+        if layout.monitors.len() != self.layout.monitors.len() {
+            // Monitor count changed, so the per-monitor texture slots no
+            // longer line up by index. Drop them and let the upload below
+            // build fresh ones.
+            self.textures = (0..layout.monitors.len()).map(|_| None).collect();
+        }
+        self.frozen = vec![None; layout.monitors.len()];
+        self.layout = layout;
 
-    /// Snapshot each monitor's current warm capture into `frozen`, and push it
-    /// into that monitor's egui texture. Called once when the overlay
-    /// transitions from hidden to shown, so the overlay displays a frozen
-    /// frame rather than continuously updating like a live view.
-    fn freeze_and_upload(&mut self, ctx: &egui::Context) {
-        for i in 0..self.captures.len() {
-            let Ok(guard) = self.captures[i].slot.lock() else {
-                // Poisoned lock — treat like "no frame yet" for this monitor
-                // rather than propagating the panic into the UI thread; the
-                // slot's writer thread is presumably in a bad state, but the
-                // rest of the overlay can carry on.
-                continue;
-            };
-            let Some(frame) = guard.clone() else {
-                continue;
-            };
-            drop(guard);
-
-            if capture::looks_suspiciously_blank(&frame) {
-                // WGC occasionally hands us a spurious near-blank frame (DWM
-                // fade transitions, secure-desktop prompts, monitor
-                // sleep/wake races). Rather than freeze that and show a
-                // broken white screen, keep whatever we last successfully
-                // froze for this monitor, if any — that's the still-valid
-                // GPU texture from a prior show even if `frozen[i]` itself
-                // was cleared to free memory when the overlay last closed
-                // (see `finish_capture`). Only if there's neither a frozen
-                // buffer nor an existing texture is there truly nothing to
-                // fall back to, in which case `ui()`'s debug tint covers for
-                // it instead of a broken white screen.
-                continue;
-            }
-
-            let color_image =
-                egui::ColorImage::from_rgba_unmultiplied([frame.width as usize, frame.height as usize], &frame.rgba);
+        let frames = capture::grab_all(&self.layout.monitors);
+        for (i, captured) in frames.into_iter().enumerate() {
+            let Some(captured) = captured else { continue };
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [captured.width as usize, captured.height as usize],
+                &captured.rgba,
+            );
             match &mut self.textures[i] {
+                // Update the existing handle in place rather than creating a
+                // new texture: a texture's pixels aren't uploaded until the
+                // end of the frame it's created on, so a fresh handle would
+                // be sampled blank (white) by the very first frame that
+                // painted it — flashing white right as the overlay appears.
                 Some(tex) => tex.set(color_image, egui::TextureOptions::LINEAR),
                 None => {
                     self.textures[i] =
                         Some(ctx.load_texture(format!("monitor-{i}"), color_image, egui::TextureOptions::LINEAR));
                 }
             }
-            self.frozen[i] = Some(frame);
+            self.frozen[i] = Some(captured);
         }
+
+        if let Some(hwnd) = self.hwnd(frame) {
+            self.assert_placement(hwnd);
+        }
+
+        self.visible = true;
+        self.placed_since_shown = true;
+        self.drag_start = None;
+        self.drag_current = None;
+        self.gesture = Gesture::None;
+        self.tool = None;
+        self.text_edit = None;
+        self.clear_annotations();
+        ctx.request_repaint();
     }
 
     /// The raw `HWND` for this window, via `raw-window-handle` — needed for
@@ -648,33 +632,6 @@ impl OverlayApp {
         }
     }
 
-    /// Flips the overlay to visible with a clean slate — shared by the tray
-    /// menu's "Show Overlay" item and the global Ctrl+Shift+S hotkey.
-    fn show_overlay(&mut self, ctx: &egui::Context) {
-        if self.closing_frames_remaining > 0 {
-            // A show request landed while the last capture's blank-frame
-            // countdown (see `closing_frames_remaining`'s doc comment) is
-            // still running. Resetting it to 0 here used to force an
-            // immediate re-placement + GPU texture re-upload on the very
-            // next frame, collapsing the blank-frame buffer that exists
-            // specifically to avoid presenting stale swapchain content
-            // during the hide transition — visible as a flash, and a
-            // plausible trigger for the occasional hotkey-press crash (a
-            // second `assert_placement`/`freeze_and_upload` landing back to
-            // back with the first, mid-DWM-transition). Dropping this
-            // request is safe: the countdown finishes in at most 2 frames,
-            // and a still-held/re-pressed hotkey will just show it then.
-            return;
-        }
-        self.visible = true;
-        self.placed_since_shown = false;
-        self.drag_start = None;
-        self.drag_current = None;
-        self.tool = None;
-        self.clear_annotations();
-        ctx.request_repaint();
-    }
-
     /// Clears the selection and hides the overlay — the standard "we're done
     /// with this capture" endpoint after Copy, Save As, Pin, or Cancel.
     ///
@@ -698,7 +655,7 @@ impl OverlayApp {
         // painted it sampled a blank/default (white) texture instead,
         // flashing white right as the overlay reappeared. Reusing the
         // existing handle via `tex.set(...)` next time (already what
-        // `freeze_and_upload` does) updates it in place with no such gap.
+        // `begin_capture` does) updates it in place with no such gap.
         self.frozen.iter_mut().for_each(|f| *f = None);
         self.closing_frames_remaining = 2;
         ctx.request_repaint();
@@ -716,17 +673,19 @@ impl eframe::App for OverlayApp {
         // Runs every pass regardless of window visibility (unlike `ui`, which
         // eframe only calls while the window is actually shown) — this is
         // where tray events must be drained, since the whole point of the
-        // tray "Show Overlay" click is to flip an initially-hidden window to
+        // tray "Capture" click is to flip an initially-hidden window to
         // visible. If this lived in `ui` instead, it would never run at all
         // while hidden, and the tray menu would appear to do nothing. Pinned
         // windows are rendered here too, for the same reason: they must keep
         // showing even while the main overlay is hidden.
+        //
+        // Note this only runs when a frame is actually requested, and while
+        // idle nothing requests one (see "Repaint scheduling" at the bottom).
+        // The tray thread wakes the event loop when it has something for us.
 
         // Belt-and-suspenders: never let egui/winit auto-detect scaling rescale
         // our physical-pixel coordinate space.
         ctx.set_pixels_per_point(1.0);
-
-        self.maybe_refresh_display_layout(ctx, frame);
 
         // --- Tray/hotkey event draining ---
 
@@ -738,7 +697,7 @@ impl eframe::App for OverlayApp {
             if event.id == self.quit_menu_id {
                 std::process::exit(0);
             } else if event.id == self.show_menu_id {
-                self.show_overlay(ctx);
+                self.begin_capture(ctx, frame);
             } else if event.id == self.stop_recording_menu_id {
                 self.stop_recording();
             } else if event.id == self.settings_menu_id {
@@ -751,10 +710,18 @@ impl eframe::App for OverlayApp {
             }
         }
 
-        // Drain the global Ctrl+Shift+S hotkey the same way — same
-        // show-overlay path, just a different trigger.
+        // Drain the global capture hotkey the same way — same path, just a
+        // different trigger. The tray thread wakes this loop via
+        // `Context::request_repaint` when it posts one (see
+        // `main::spawn_tray_icon`); without that, nothing would poll this
+        // channel at all while the app is idle.
+        // Several presses queued in one pass collapse into one capture.
+        let mut triggered = false;
         while self.hotkey_events.try_recv().is_ok() {
-            self.show_overlay(ctx);
+            triggered = true;
+        }
+        if triggered {
+            self.begin_capture(ctx, frame);
         }
 
         // --- Closing countdown + placement/visibility ---
@@ -770,11 +737,7 @@ impl eframe::App for OverlayApp {
         let should_hide_now = was_closing && self.closing_frames_remaining == 0;
 
         if let Some(hwnd) = self.hwnd(frame) {
-            if self.visible && !self.placed_since_shown {
-                self.assert_placement(hwnd);
-                self.freeze_and_upload(ctx);
-                self.placed_since_shown = true;
-            } else if self.visible {
+            if self.visible {
                 // Other apps' own topmost windows (notification toasts, chat
                 // popups, etc.) can reclaim the top Z-order spot after we set
                 // it once — reassert every frame while shown so the overlay
@@ -790,6 +753,18 @@ impl eframe::App for OverlayApp {
             }
         }
 
+        // A capture requested mid-close was latched rather than dropped; now
+        // that the countdown is done, honor it. Deliberately not on the same
+        // pass as `should_hide_now`: re-placing the window immediately after
+        // moving it off-screen is the back-to-back mid-DWM-transition thrash
+        // the closing countdown exists to avoid in the first place. Waiting a
+        // frame costs nothing — `pending_show` keeps us out of the idle path
+        // below, so the next frame comes straight away.
+        if self.pending_show && self.closing_frames_remaining == 0 && !self.visible && !should_hide_now {
+            self.pending_show = false;
+            self.begin_capture(ctx, frame);
+        }
+
         // --- Always-on sub-windows ---
         self.render_pins(ctx);
         self.render_settings_window(ctx);
@@ -798,12 +773,12 @@ impl eframe::App for OverlayApp {
         // --- Recording frame sampling ---
 
         // Sample the live desktop into the active recording, if any — reads
-        // straight from the still-warm per-monitor capture sessions rather
-        // than `self.frozen` (which only updates when the overlay itself is
-        // shown, and a recording keeps running with the overlay hidden).
-        if let Some(recorder) = &mut self.recording {
-            let live_frames: Vec<Option<SharedFrame>> = self
-                .captures
+        // straight from the streaming capture sessions started alongside the
+        // recording rather than `self.frozen` (which only updates when the
+        // overlay itself is shown, and a recording keeps running with the
+        // overlay hidden).
+        if let (Some(recorder), Some(captures)) = (&mut self.recording, &self.recording_captures) {
+            let live_frames: Vec<Option<SharedFrame>> = captures
                 .iter()
                 .map(|c| c.slot.lock().ok().and_then(|guard| guard.clone()))
                 .collect();
@@ -812,16 +787,33 @@ impl eframe::App for OverlayApp {
 
         // --- Repaint scheduling ---
 
-        // Keep polling for tray events even while hidden/idle. While visible
-        // or recording, repaint at a tighter interval — for `keep_on_top`
-        // above, and so the recording sampling loop actually keeps up with
-        // its target frame rate instead of being throttled to 10fps.
-        // Keep the tight interval while the dock is open too (including its
-        // Stopped state, where `recording` is already `None`) so its buttons
-        // stay responsive.
+        // Only ask for another frame when something is actually on screen.
+        // When nothing is, we deliberately request *nothing*, which lets
+        // eframe's event loop settle into `ControlFlow::Wait` and the process
+        // go genuinely idle — no repaints, no swapchain presents of a
+        // virtual-desktop-sized window, no CPU. Requesting a repaint on a
+        // timer here instead (as this used to) meant rsnap never stopped
+        // rendering for its entire lifetime.
+        //
+        // Nothing polls the tray/hotkey channels while parked, so the tray
+        // thread wakes us explicitly via `Context::request_repaint` — see
+        // `main::spawn_tray_icon`.
+        //
+        // Pins and the Settings window are `show_viewport_immediate` children
+        // rendered from this function, so they only get repainted when the
+        // parent does and have to keep us awake while they're open. The dock
+        // needs the tight interval both for its buttons and so the recording
+        // sampling above keeps up with its target frame rate.
         let dock_open = self.recording.is_some() || self.recording_finished.is_some();
-        let interval = if self.visible || dock_open { 16 } else { 100 };
-        ctx.request_repaint_after(std::time::Duration::from_millis(interval));
+        let needs_frames = self.visible
+            || dock_open
+            || self.closing_frames_remaining > 0
+            || self.pending_show
+            || !self.pins.is_empty()
+            || self.settings_draft.is_some();
+        if needs_frames {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1750,6 +1742,10 @@ impl OverlayApp {
                 Err(e) => crate::logging::log_error(format!("Failed to finalize recording: {e}")),
             }
         }
+        // Nothing samples these once the recorder is gone, and dropping them
+        // stops their background threads — the app has to be able to go fully
+        // idle again after a recording, not just after a screenshot.
+        self.recording_captures = None;
 
         if let Some(path) = finished {
             if let Some(border) = &self.recording_border {
@@ -1774,6 +1770,7 @@ impl OverlayApp {
         if let Some(border) = self.recording_border.take() {
             border.close();
         }
+        self.recording_captures = None;
         self.recording_finished = None;
         self.recording_rect = None;
     }
@@ -1795,6 +1792,11 @@ impl OverlayApp {
                 self.config.recording_container,
             ) {
                 Ok(recorder) => {
+                    // A recording needs a continuous frame source, so this is
+                    // the one place streaming capture sessions get started —
+                    // and they live exactly as long as the recording does, so
+                    // an idle rsnap has none (see `capture`'s module doc).
+                    self.recording_captures = Some(capture::start_all(&self.layout.monitors));
                     self.recording = Some(recorder);
                     if let Some(border) = self.recording_border.take() {
                         border.close();
