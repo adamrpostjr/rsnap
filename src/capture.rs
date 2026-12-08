@@ -18,7 +18,7 @@
 //! monitor, every capture, pure black. WGC's frame pool hands over the current
 //! surface instead of a delta, which is why it's the fallback here.
 //!
-//! **Recording ([`start_all`]) still streams**, via one Windows Graphics
+//! **Recording ([`start_for_rect`]) still streams**, via one Windows Graphics
 //! Capture session per monitor pushing frames into a [`FrameSlot`]. A
 //! recording genuinely needs a continuous frame source, so that push model is
 //! the right shape there — but those sessions are now started when recording
@@ -44,11 +44,19 @@ use crate::monitors::{MonitorInfo, PxRect};
 type HandlerError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The latest captured frame for one monitor: RGBA8, no row padding.
+///
+/// The pixel buffer is behind an `Arc` so that cloning a `SharedFrame` is a
+/// refcount bump rather than a multi-megabyte `memcpy`. That matters a lot on
+/// the recording path, which reads a frame out from behind its mutex, keeps a
+/// "last known good" copy of it, and hands it to the cropper — three clones
+/// per monitor per frame, each of which used to copy the monitor's entire
+/// RGBA buffer (~8 MB at 1080p, ~33 MB at 4K). Nothing ever mutates a frame
+/// after it's published, so sharing the buffer is free of aliasing concerns.
 #[derive(Clone)]
 pub struct SharedFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: std::sync::Arc<Vec<u8>>,
 }
 
 /// Shared cell holding a monitor's latest captured frame, written by that
@@ -291,7 +299,7 @@ fn blit_monitor(m: &MonitorInfo) -> Option<SharedFrame> {
                 SharedFrame {
                     width: width as u32,
                     height: height as u32,
-                    rgba,
+                    rgba: Arc::new(rgba),
                 }
             });
 
@@ -388,7 +396,7 @@ impl GraphicsCaptureApiHandler for MonitorFrameHandler {
         let mut scratch = Vec::new();
         let mut rgba = buffer.as_nopadding_buffer(&mut scratch).to_vec();
 
-        // Already RGBA (see `ColorFormat::Rgba8` in `start_all`), so this is
+        // Already RGBA (see `ColorFormat::Rgba8` in `start_for_rect`), so this is
         // only forcing alpha opaque — see `normalize_pixels` for why.
         normalize_pixels(&mut rgba, false);
 
@@ -397,8 +405,20 @@ impl GraphicsCaptureApiHandler for MonitorFrameHandler {
         // keep going rather than propagating the panic — a dropped frame is
         // harmless, this slot gets overwritten again on the next tick.
         match self.slot.lock() {
-            Ok(mut guard) => *guard = Some(SharedFrame { width, height, rgba }),
-            Err(poisoned) => *poisoned.into_inner() = Some(SharedFrame { width, height, rgba }),
+            Ok(mut guard) => {
+                *guard = Some(SharedFrame {
+                    width,
+                    height,
+                    rgba: Arc::new(rgba),
+                })
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = Some(SharedFrame {
+                    width,
+                    height,
+                    rgba: Arc::new(rgba),
+                })
+            }
         }
         Ok(())
     }
@@ -407,10 +427,14 @@ impl GraphicsCaptureApiHandler for MonitorFrameHandler {
 /// A single monitor's streaming capture session, used only while a recording
 /// is active. Holding this alive keeps the background capture thread running;
 /// nothing needs to be done with it beyond keeping it in scope and reading
-/// `slot`. Dropping it stops the thread.
+/// `slot`. **Dropping it does NOT stop the thread** — `windows_capture`'s
+/// `CaptureControl` has no `Drop` impl, so simply letting a `MonitorCapture`
+/// go out of scope just detaches its background thread, which keeps
+/// capturing and burning CPU forever. Callers must call [`MonitorCapture::stop`]
+/// (or [`stop_all`]) explicitly before discarding these.
 ///
 /// `_control` is `None` when this monitor's session failed to start (see
-/// `start_all`) — `slot` then simply never receives a frame, and callers that
+/// `start_for_rect`) — `slot` then simply never receives a frame, and callers that
 /// treat "no frame yet" as "nothing to show for this monitor" (which they
 /// already have to, for the pre-first-frame case) handle it for free.
 pub struct MonitorCapture {
@@ -418,27 +442,71 @@ pub struct MonitorCapture {
     _control: Option<CaptureControl<MonitorFrameHandler, HandlerError>>,
 }
 
-/// Start one streaming capture session per monitor, in the same order as
-/// `monitors` — the returned `Vec` is always the same length, so callers can
-/// keep zipping it against `monitors` by index.
+impl MonitorCapture {
+    /// Stops this session's background capture thread and joins it. A
+    /// failure here only means it's already gone, which is the outcome we
+    /// wanted anyway (mirrors the one-shot `grab_wgc_once` path above).
+    fn stop(self) {
+        if let Some(control) = self._control {
+            let _ = control.stop();
+        }
+    }
+}
+
+/// Stops every session in `captures`, joining each background thread before
+/// returning. Must be called whenever a recording's capture sessions are torn
+/// down — see [`MonitorCapture`]'s doc comment for why dropping the `Vec`
+/// alone is not enough.
+pub fn stop_all(captures: Vec<MonitorCapture>) {
+    for capture in captures {
+        capture.stop();
+    }
+}
+
+/// Start a streaming capture session for every monitor that `rect` overlaps,
+/// in the same order as `monitors` — the returned `Vec` is always the same
+/// length, so callers can keep zipping it against `monitors` by index.
 ///
 /// This is the **recording** path only. Stills go through [`grab_all`], which
 /// pulls a frame on demand instead; these sessions push frames continuously
 /// and so are started when a recording starts and dropped when it stops,
 /// never held at idle.
 ///
-/// A monitor whose capture session fails to start (e.g. a transient WGC
-/// hiccup, or a monitor that's mid-disconnect) gets a `MonitorCapture` whose
-/// slot simply never receives a frame, rather than aborting the whole
-/// process — the overlay still comes up and works normally for every other
-/// monitor.
-pub fn start_all(monitors: &[MonitorInfo]) -> Vec<MonitorCapture> {
-    monitors
-        .iter()
-        .map(|m| {
-            let slot: FrameSlot = Arc::new(Mutex::new(None));
-            let target = Monitor::from_raw_hmonitor(m.hmonitor as *mut std::ffi::c_void);
+/// Two things here are about how long "Record" takes to actually begin.
+///
+/// First, only the monitors the recording region touches get a session at
+/// all. `crop_virtual_desktop` already skips any monitor that doesn't overlap
+/// the rect, so a session on one never contributed a single pixel — it just
+/// cost a D3D device and a capture thread to start, and then a full-monitor
+/// frame to copy and lock past on every encoded frame. On a four-monitor desk
+/// recording a region on one screen, that's three sessions of pure waste.
+///
+/// Second, the ones that remain start concurrently. Despite the name,
+/// `start_free_threaded` blocks its caller until the session's own thread has
+/// initialized WinRT, spun up a dispatcher queue, created a Direct3D device,
+/// and called `start_capture` — so starting them in a loop paid that cost
+/// once per monitor, end to end. Started together, a multi-monitor region
+/// costs roughly what its slowest single monitor does.
+///
+/// A monitor that `rect` misses, or whose session fails to start (a transient
+/// WGC hiccup, a monitor mid-disconnect), gets a `MonitorCapture` whose slot
+/// simply never receives a frame. Callers already have to handle that for the
+/// before-the-first-frame case, so it needs no special casing.
+pub fn start_for_rect(monitors: &[MonitorInfo], rect: PxRect) -> Vec<MonitorCapture> {
+    let mut pending = Vec::with_capacity(monitors.len());
 
+    for m in monitors {
+        let slot: FrameSlot = Arc::new(Mutex::new(None));
+        if !m.rect.intersects(rect) {
+            pending.push((slot, None));
+            continue;
+        }
+
+        let hmonitor = m.hmonitor;
+        let name = m.name.clone();
+        let thread_slot = slot.clone();
+        let handle = std::thread::spawn(move || {
+            let target = Monitor::from_raw_hmonitor(hmonitor as *mut std::ffi::c_void);
             let settings = Settings::new(
                 target,
                 CursorCaptureSettings::WithoutCursor,
@@ -447,24 +515,35 @@ pub fn start_all(monitors: &[MonitorInfo]) -> Vec<MonitorCapture> {
                 MinimumUpdateIntervalSettings::Default,
                 DirtyRegionSettings::Default,
                 ColorFormat::Rgba8,
-                slot.clone(),
+                thread_slot,
             );
-
-            let control = match MonitorFrameHandler::start_free_threaded(settings) {
+            match MonitorFrameHandler::start_free_threaded(settings) {
                 Ok(control) => Some(control),
                 Err(e) => {
                     crate::logging::log_error(format!(
-                        "Failed to start capture session for monitor {} ({}): {e}",
-                        m.name, m.hmonitor
+                        "Failed to start capture session for monitor {name} ({hmonitor}): {e}"
                     ));
                     None
                 }
-            };
-
-            MonitorCapture {
-                slot,
-                _control: control,
             }
+        });
+        pending.push((slot, Some(handle)));
+    }
+
+    pending
+        .into_iter()
+        .map(|(slot, handle)| MonitorCapture {
+            slot,
+            // A panic on a starter thread is reported and treated the same as
+            // a session that failed to start — one monitor missing from the
+            // recording beats losing the whole take.
+            _control: handle.and_then(|h| match h.join() {
+                Ok(control) => control,
+                Err(_) => {
+                    crate::logging::log_error("capture session starter thread panicked");
+                    None
+                }
+            }),
         })
         .collect()
 }

@@ -48,6 +48,11 @@ impl PxRect {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
+    /// True if this rect and `other` share any pixel.
+    pub fn intersects(&self, other: PxRect) -> bool {
+        self.left < other.right && other.left < self.right && self.top < other.bottom && other.top < self.bottom
+    }
+
     /// Clamp a point to lie within this rect.
     pub fn clamp_point(&self, x: i32, y: i32) -> (i32, i32) {
         (

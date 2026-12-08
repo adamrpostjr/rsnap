@@ -95,8 +95,14 @@ fn hotkey_modifiers(hotkey: &HotkeyConfig) -> HOT_KEY_MODIFIERS {
 fn spawn_tray_icon(
     hotkey: HotkeyConfig,
     waker: Arc<OnceLock<egui::Context>>,
-) -> (MenuId, MenuId, MenuId, MenuId, crossbeam_channel::Receiver<()>, Receiver<MenuEvent>) {
-    let (id_tx, id_rx) = std::sync::mpsc::channel::<(MenuId, MenuId, MenuId, MenuId)>();
+) -> (
+    MenuId,
+    MenuId,
+    MenuId,
+    crossbeam_channel::Receiver<()>,
+    Receiver<MenuEvent>,
+) {
+    let (id_tx, id_rx) = std::sync::mpsc::channel::<(MenuId, MenuId, MenuId)>();
     let (hotkey_tx, hotkey_rx) = crossbeam_channel::unbounded::<()>();
     let (menu_tx, menu_rx) = crossbeam_channel::unbounded::<MenuEvent>();
 
@@ -115,15 +121,12 @@ fn spawn_tray_icon(
     std::thread::spawn(move || {
         let menu = Menu::new();
         let show_item = MenuItem::new(format!("Capture ({})", hotkey.label()), true, None);
-        let stop_recording_item = MenuItem::new("Stop Recording", true, None);
         let settings_item = MenuItem::new("Settings...", true, None);
         let quit_item = MenuItem::new("Quit", true, None);
         menu.append(&show_item).expect("append show item");
-        menu.append(&stop_recording_item).expect("append stop recording item");
         menu.append(&settings_item).expect("append settings item");
         menu.append(&quit_item).expect("append quit item");
         let show_id = show_item.id().clone();
-        let stop_recording_id = stop_recording_item.id().clone();
         let settings_id = settings_item.id().clone();
         let quit_id = quit_item.id().clone();
 
@@ -146,7 +149,7 @@ fn spawn_tray_icon(
         }
 
         id_tx
-            .send((show_id, stop_recording_id, settings_id, quit_id))
+            .send((show_id, settings_id, quit_id))
             .expect("main thread went away before tray thread could report its menu ids");
 
         unsafe {
@@ -168,8 +171,8 @@ fn spawn_tray_icon(
         }
     });
 
-    let (show_id, stop_recording_id, settings_id, quit_id) = id_rx.recv().expect("tray icon thread failed to start");
-    (show_id, stop_recording_id, settings_id, quit_id, hotkey_rx, menu_rx)
+    let (show_id, settings_id, quit_id) = id_rx.recv().expect("tray icon thread failed to start");
+    (show_id, settings_id, quit_id, hotkey_rx, menu_rx)
 }
 
 /// Asserts Per-Monitor-V2 DPI awareness in-process, belt-and-suspenders
@@ -182,6 +185,35 @@ fn init_dpi_awareness() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+}
+
+/// Routes wgpu's own device-level failures into `rsnap.log`.
+///
+/// Two crashes so far have been the same panic out of `egui-wgpu`'s renderer
+/// — `Queue::write_buffer_with` returning `None` while filling the index
+/// buffer — and in both the logged buffer capacity was comfortably larger
+/// than the requested write, so it wasn't a sizing bug on egui's side. That
+/// call only fails for device-level reasons (the device lost, or the staging
+/// allocation refused), and wgpu reports those through these two callbacks
+/// *before* the caller ever sees a `None`. Neither was hooked up, so the log
+/// only ever held the downstream panic with none of the context that would
+/// say which of the two it was.
+///
+/// Purely diagnostic — this changes no behavior, it just means the next
+/// occurrence arrives with the actual cause attached.
+fn install_wgpu_error_logging(render_state: Option<&egui_wgpu::RenderState>) {
+    let Some(render_state) = render_state else {
+        logging::log_error("no wgpu render state available; graphics errors will not be logged");
+        return;
+    };
+    render_state
+        .device
+        .on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
+            logging::log_error(format!("wgpu error: {e}"));
+        }));
+    render_state.device.set_device_lost_callback(|reason, message| {
+        logging::log_error(format!("wgpu device lost ({reason:?}): {message}"));
+    });
 }
 
 /// Installs a panic hook that logs the panic message/location via
@@ -209,8 +241,7 @@ fn main() -> eframe::Result {
     let layout = DisplayLayout::enumerate();
 
     let waker: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
-    let (show_id, stop_recording_id, settings_id, quit_id, hotkey_events, menu_events) =
-        spawn_tray_icon(config.hotkey, waker.clone());
+    let (show_id, settings_id, quit_id, hotkey_events, menu_events) = spawn_tray_icon(config.hotkey, waker.clone());
 
     let vd = layout.virtual_desktop;
     // Deliberately NOT setting `.with_always_on_top()` here: an always-on-top
@@ -262,13 +293,13 @@ fn main() -> eframe::Result {
             // Hand the tray thread the context it needs to wake this one out
             // of `ControlFlow::Wait` — see `spawn_tray_icon`.
             let _ = waker.set(cc.egui_ctx.clone());
+            install_wgpu_error_logging(cc.wgpu_render_state.as_ref());
             let icons = icons::load_all(&cc.egui_ctx, 20);
             Ok(Box::new(OverlayApp::new(
                 layout,
                 menu_events,
                 quit_id,
                 show_id,
-                stop_recording_id,
                 settings_id,
                 icons,
                 hotkey_events,

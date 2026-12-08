@@ -162,9 +162,8 @@ fn force_foreground(hwnd: HWND) {
         };
 
         let ours = foreground_thread == current_thread || foreground_pid == GetCurrentProcessId();
-        let attached = foreground_thread != 0
-            && !ours
-            && { AttachThreadInput(current_thread, foreground_thread, true).as_bool() };
+        let attached =
+            foreground_thread != 0 && !ours && { AttachThreadInput(current_thread, foreground_thread, true).as_bool() };
 
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));

@@ -50,6 +50,11 @@ pub struct Recorder {
     /// whatever last looked real rather than encoding the blank frame
     /// as-is.
     last_good_frames: Vec<Option<SharedFrame>>,
+    /// Reused destination for [`to_bgra_bottom_up`]. A recording pushes a
+    /// full-region frame several times a second; allocating (and zeroing) a
+    /// fresh multi-megabyte `Vec` for each one was pure churn on the
+    /// allocator, so the buffer is kept and resized in place instead.
+    bgra_scratch: Vec<u8>,
 }
 
 impl Recorder {
@@ -91,12 +96,27 @@ impl Recorder {
             paused_at: None,
             paused_total: Duration::ZERO,
             last_good_frames: vec![None; monitor_count],
+            bgra_scratch: Vec::new(),
         })
     }
 
     /// The file this recording is being written to.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Restarts the recording clock from now.
+    ///
+    /// `start` has to set the clock when it builds the encoder, but the
+    /// caller then still has to wait for the capture sessions feeding this
+    /// recorder to come up (see `capture::start_for_rect`). Without this the
+    /// whole of that wait would land in the encoded timeline as a lead-in
+    /// before the first real frame, and in the dock's and border's timers as
+    /// a head start. Called once, the moment the recording is genuinely
+    /// live.
+    pub fn mark_live(&mut self) {
+        self.started_at = Instant::now();
+        self.last_pushed_at = None;
     }
 
     /// Recording time so far, excluding any paused spans (so a paused
@@ -108,6 +128,31 @@ impl Recorder {
     /// Whether the recording is currently paused.
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// How long the configured frame rate wants between encoded frames.
+    pub fn frame_interval(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.fps.max(1) as f64)
+    }
+
+    /// Whether [`maybe_push_frame`](Self::maybe_push_frame) would actually do
+    /// any work right now.
+    ///
+    /// Exposed so the caller can make the throttle decision *before* reading
+    /// the live capture slots. `logic()` runs far more often than the target
+    /// frame rate, and gathering the frames to hand in means locking each
+    /// monitor's slot and cloning what's inside — cheap now that the pixels
+    /// are behind an `Arc` (see `capture::SharedFrame`), but still pointless
+    /// work on a pass that's only going to be thrown away by the throttle
+    /// below.
+    pub fn is_due(&self) -> bool {
+        if self.paused {
+            return false;
+        }
+        match self.last_pushed_at {
+            Some(last) => last.elapsed() >= self.frame_interval(),
+            None => true,
+        }
     }
 
     /// Total time spent paused, including the currently-open pause span if
@@ -147,15 +192,10 @@ impl Recorder {
     pub fn maybe_push_frame(&mut self, monitors: &[MonitorInfo], frames: &[Option<SharedFrame>]) {
         // While paused, push nothing — the encoder simply gets no frames for
         // that span, and the timestamp math below (which subtracts paused
-        // time) makes the next real frame continue seamlessly.
-        if self.paused {
-            return;
-        }
-
-        let interval = Duration::from_secs_f64(1.0 / self.fps as f64);
-        if let Some(last) = self.last_pushed_at
-            && last.elapsed() < interval
-        {
+        // time) makes the next real frame continue seamlessly. `is_due` also
+        // covers the frame-rate throttle; callers are expected to consult it
+        // first, but re-checking here keeps this correct on its own.
+        if !self.is_due() {
             return;
         }
         self.last_pushed_at = Some(Instant::now());
@@ -180,7 +220,7 @@ impl Recorder {
         let Some(cropped) = capture::crop_virtual_desktop(monitors, &sanitized, self.rect) else {
             return;
         };
-        let bgra = to_bgra_bottom_up(&cropped);
+        to_bgra_bottom_up(&cropped, &mut self.bgra_scratch);
         // 100ns ticks, matching `TimeSpan`'s unit (see the encoder's own
         // audio-clock math, which uses the same 10_000_000-per-second base).
         // Use paused-adjusted elapsed so the encoded timeline has no gap
@@ -188,7 +228,7 @@ impl Recorder {
         let timestamp = self.elapsed().as_micros() as i64 * 10;
 
         if let Some(encoder) = &mut self.encoder
-            && let Err(e) = encoder.send_frame_buffer(&bgra, timestamp)
+            && let Err(e) = encoder.send_frame_buffer(&self.bgra_scratch, timestamp)
         {
             crate::logging::log_error(format!("Recording frame send failed: {e}"));
         }
@@ -209,11 +249,14 @@ impl Recorder {
 /// bottom-to-top row order — our own capture pipeline produces top-down
 /// RGBA (the natural order for `image::RgbaImage`), so every frame needs
 /// its channels reordered and its rows reversed before being handed off.
-fn to_bgra_bottom_up(img: &image::RgbaImage) -> Vec<u8> {
+fn to_bgra_bottom_up(img: &image::RgbaImage, out: &mut Vec<u8>) {
     let (w, h) = img.dimensions();
     let row_bytes = (w * 4) as usize;
     let src = img.as_raw();
-    let mut out = vec![0u8; src.len()];
+    // Resized rather than reallocated: every row is fully overwritten below,
+    // so there's nothing to clear and the previous frame's allocation is
+    // reused as-is whenever the region size hasn't changed.
+    out.resize(src.len(), 0);
 
     for y in 0..h as usize {
         let src_row = &src[y * row_bytes..(y + 1) * row_bytes];
@@ -227,7 +270,6 @@ fn to_bgra_bottom_up(img: &image::RgbaImage) -> Vec<u8> {
             dst_row[x * 4 + 3] = s[3];
         }
     }
-    out
 }
 
 fn local_now() -> SYSTEMTIME {

@@ -6,11 +6,23 @@
 ; no system-wide dependencies to register. Build with:
 ;   makensis installer.nsi
 ; after `cargo build --release` has produced target\release\rsnap.exe.
+;
+; VERSION has to be kept in step with Cargo.toml by hand — makensis has no
+; way to read it from there. It can also be overridden per invocation without
+; editing this file:
+;   makensis /DVERSION=0.2.1 installer.nsi
+; It names the output file as well as the Add/Remove Programs entry, so each
+; release is identifiable on disk instead of every build being a same-named
+; rsnap-setup.exe.
 
 !include "MUI2.nsh"
 
+!ifndef VERSION
+    !define VERSION "0.2.0"
+!endif
+
 Name "rsnap"
-OutFile "rsnap-setup.exe"
+OutFile "rsnap-setup-${VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\rsnap"
 RequestExecutionLevel user
 Unicode true
@@ -50,7 +62,7 @@ Section "rsnap" SecMain
     WriteUninstaller "$INSTDIR\Uninstall.exe"
 
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "rsnap"
-    WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "0.1.4"
+    WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Adam Post"
     WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" "$INSTDIR\Uninstall.exe"
     WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"

@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crossbeam_channel::Receiver;
 use eframe::egui;
@@ -40,6 +41,18 @@ use crate::output;
 use crate::recording::{self, Recorder};
 use crate::recording_border;
 use crate::win32;
+
+/// How many `logic()` passes a retired egui texture handle is held for before
+/// it's actually released — see `OverlayApp::retired_grace`.
+///
+/// Two is the smallest value that's provably safe. A handle can be retired
+/// from anywhere in a pass, including from `ui()` (a toolbar click calling
+/// `finish_capture`) or from a child viewport rendered inside `logic()` (a
+/// pin closing), and in either case a paint list naming its texture id has
+/// already been recorded for that pass and won't be submitted until the pass
+/// ends. Waiting for one *whole* subsequent pass to also come and go puts the
+/// release strictly after that submission.
+const RETIRE_GRACE_PASSES: u8 = 2;
 
 /// What an in-progress drag on the capture area is currently doing. Decided
 /// once at `drag_started` (based on where the press landed and which tool is
@@ -184,6 +197,33 @@ enum DockAction {
     Close,
 }
 
+/// What `start_recording` produces on its worker thread: everything a live
+/// recording needs, or why it couldn't be built.
+type StartupResult = Result<(Recorder, Vec<MonitorCapture>), String>;
+
+/// A recording that's been asked for but hasn't begun encoding yet.
+///
+/// Starting a recording is slow — a Media Foundation encoder plus a Windows
+/// Graphics Capture session per monitor in the region — and it used to run
+/// inline, so "Record" sat there doing nothing visible for as long as that
+/// took. It now runs on a worker thread underneath a countdown: the region
+/// outline appears immediately, the user gets told what's about to happen,
+/// and the startup cost is spent inside a wait they're already expecting.
+///
+/// Recording begins when the countdown has finished *and* the worker has
+/// finished, whichever is later — so a slow start still can't produce a
+/// recording that claims to have begun before it did.
+struct PendingRecording {
+    rect: PxRect,
+    /// When the countdown reaches zero.
+    starts_at: Instant,
+    /// Seconds last sent to the border, so it's only told when the number
+    /// actually changes rather than on every pass.
+    last_shown: u32,
+    /// `None` once joined.
+    worker: Option<std::thread::JoinHandle<StartupResult>>,
+}
+
 /// A screenshot pinned to a separate always-on-top floating window,
 /// independent of the main editor overlay.
 struct PinnedWindow {
@@ -227,10 +267,33 @@ pub struct OverlayApp {
     /// ("Texture with 'egui_texid_Managed(N)' label is invalid"), which with
     /// no console attached is a silent crash.
     ///
-    /// So unwanted handles come here instead and are released from
-    /// `logic()` only while the overlay is hidden and idle, by which point
-    /// no paint list anywhere can still reference them.
+    /// So unwanted handles come here instead and are released from `logic()`
+    /// only once `retired_grace` has counted down — see that field.
     retired_textures: Vec<egui::TextureHandle>,
+    /// Passes that still have to elapse before `retired_textures` can be
+    /// freed. Reset to [`RETIRE_GRACE_PASSES`] by [`OverlayApp::retire`]
+    /// every time something new is retired, and counted down once per
+    /// `logic()` pass.
+    ///
+    /// This replaces an earlier rule that only released retired handles
+    /// while the overlay was hidden *and* no pin or recording dock was open.
+    /// That rule was wrong in both directions. It freed too eagerly in one
+    /// specific case — closing the last pin retires that pin's texture from
+    /// `render_pins`, and every condition then read as "idle" on that very
+    /// same pass, so the handle was dropped while the paint list the pin had
+    /// just produced still referenced its id. And it freed too late in
+    /// general: while *any* pin stayed open, nothing was ever released, so
+    /// each subsequent capture's retired annotation textures (Blur / Invert
+    /// / Magic Erase hold a full-size image each) piled up untouched for as
+    /// long as that pin lived. Both failure modes end at the same place — a
+    /// `wgpu` panic out of `egui-wgpu`'s renderer, which with no console
+    /// attached is a silent crash.
+    ///
+    /// Counting passes instead is both stricter (a handle always outlives
+    /// every paint list that could name it, including one produced later in
+    /// the same pass it was retired on) and unconditional (nothing on screen
+    /// can pin the queue open indefinitely).
+    retired_grace: u8,
     /// Physical pixel placement has been asserted via raw SetWindowPos at least
     /// once since the window became visible.
     placed_since_shown: bool,
@@ -254,7 +317,6 @@ pub struct OverlayApp {
     menu_events: Receiver<MenuEvent>,
     quit_menu_id: tray_icon::menu::MenuId,
     show_menu_id: tray_icon::menu::MenuId,
-    stop_recording_menu_id: tray_icon::menu::MenuId,
     settings_menu_id: tray_icon::menu::MenuId,
     /// Fires on the global Ctrl+Shift+S hotkey (registered on the tray
     /// thread — see `main::spawn_tray_icon`), draining the exact same
@@ -275,6 +337,9 @@ pub struct OverlayApp {
     /// Copy/Save As. Initialized from `config.autosave_enabled`, changed
     /// live when Settings is saved.
     autosave_enabled: bool,
+    /// A recording whose countdown is still running, if any — see
+    /// [`PendingRecording`]. Mutually exclusive with `recording`.
+    pending_recording: Option<PendingRecording>,
     /// Active screen recording, if any — outlives the selection/toolbar
     /// itself (the overlay hides immediately on "Record" so the desktop
     /// stays interactive), so this lives at the app level rather than as
@@ -356,7 +421,6 @@ impl OverlayApp {
         menu_events: Receiver<MenuEvent>,
         quit_menu_id: tray_icon::menu::MenuId,
         show_menu_id: tray_icon::menu::MenuId,
-        stop_recording_menu_id: tray_icon::menu::MenuId,
         settings_menu_id: tray_icon::menu::MenuId,
         icons: HashMap<Icon, egui::TextureHandle>,
         hotkey_events: Receiver<()>,
@@ -370,6 +434,7 @@ impl OverlayApp {
             frozen: vec![None; monitor_count],
             textures: (0..monitor_count).map(|_| None).collect(),
             retired_textures: Vec::new(),
+            retired_grace: 0,
             placed_since_shown: false,
             visible: false,
             closing_frames_remaining: 0,
@@ -379,10 +444,10 @@ impl OverlayApp {
             menu_events,
             quit_menu_id,
             show_menu_id,
-            stop_recording_menu_id,
             settings_menu_id,
             hotkey_events,
             autosave_enabled: config.autosave_enabled,
+            pending_recording: None,
             recording: None,
             recording_border: None,
             recording_finished: None,
@@ -451,7 +516,8 @@ impl OverlayApp {
             // longer line up by index. Retire them (see `retired_textures`
             // for why they can't just be dropped) and let the upload below
             // build fresh ones.
-            self.retired_textures.extend(self.textures.drain(..).flatten());
+            let stale: Vec<_> = self.textures.drain(..).flatten().collect();
+            self.retire_all(stale);
             self.textures = (0..layout.monitors.len()).map(|_| None).collect();
         }
         self.frozen = vec![None; layout.monitors.len()];
@@ -589,8 +655,8 @@ impl OverlayApp {
     /// `Config::undo_history_limit` — see the comment below.
     fn push_annotation(&mut self, ann: Annotation) {
         self.annotations.truncate(self.undo_index);
-        self.retired_textures
-            .extend(self.annotation_textures.drain(self.undo_index..).flatten());
+        let redoable: Vec<_> = self.annotation_textures.drain(self.undo_index..).flatten().collect();
+        self.retire_all(redoable);
         self.annotations.push(ann);
         self.annotation_textures.push(None);
         self.undo_index += 1;
@@ -604,10 +670,30 @@ impl OverlayApp {
         if limit > 0 && self.annotations.len() > limit {
             let excess = self.annotations.len() - limit;
             self.annotations.drain(0..excess);
-            self.retired_textures
-                .extend(self.annotation_textures.drain(0..excess).flatten());
+            let dropped: Vec<_> = self.annotation_textures.drain(0..excess).flatten().collect();
+            self.retire_all(dropped);
             self.undo_index -= excess;
         }
+    }
+
+    /// Queues one texture handle for release, restarting the grace period
+    /// (see `retired_grace`). Every retirement in this file goes through
+    /// here or [`retire_all`](Self::retire_all) so nothing can be queued
+    /// without also arming the delay.
+    fn retire(&mut self, tex: egui::TextureHandle) {
+        self.retired_textures.push(tex);
+        self.retired_grace = RETIRE_GRACE_PASSES;
+    }
+
+    /// [`retire`](Self::retire) for a batch. Callers generally have to
+    /// collect their iterator first — it's usually draining a field of
+    /// `self`, which can't stay borrowed across the call.
+    fn retire_all(&mut self, textures: Vec<egui::TextureHandle>) {
+        if textures.is_empty() {
+            return;
+        }
+        self.retired_textures.extend(textures);
+        self.retired_grace = RETIRE_GRACE_PASSES;
     }
 
     /// Drops all markup for the current selection — called when a fresh
@@ -620,7 +706,8 @@ impl OverlayApp {
         // is called mid-`ui()` by a toolbar click, *after* `paint_annotations`
         // has already recorded draws against these ids this frame. See
         // `retired_textures`.
-        self.retired_textures.extend(self.annotation_textures.drain(..).flatten());
+        let all: Vec<_> = self.annotation_textures.drain(..).flatten().collect();
+        self.retire_all(all);
         self.undo_index = 0;
     }
 
@@ -640,7 +727,7 @@ impl OverlayApp {
             // annotation has already been painted this frame — retire, don't
             // drop. See `retired_textures`.
             if let Some(tex) = self.annotation_textures.remove(idx) {
-                self.retired_textures.push(tex);
+                self.retire(tex);
             }
             self.undo_index -= 1;
         }
@@ -717,28 +804,27 @@ impl eframe::App for OverlayApp {
         // our physical-pixel coordinate space.
         ctx.set_pixels_per_point(1.0);
 
-        // Release textures retired since the last pass, but only with the
-        // overlay hidden and no close countdown in flight — i.e. at a point
-        // where `ui()` has been returning early and no paint list can still
-        // reference them. Doing it here, at the top of the pass and before
-        // anything paints, is what makes it safe. See `retired_textures`.
-        if !self.visible && self.closing_frames_remaining == 0 && !self.retired_textures.is_empty() {
-            self.retired_textures.clear();
-        }
+        // Age the retired-texture queue before anything in this pass has had
+        // a chance to add to it. Anything retired later on — by a capture
+        // starting, a pin closing, or `ui()` finishing a capture — re-arms
+        // the counter, so it can only reach zero on a pass where nothing new
+        // was queued. See `retired_grace`.
+        self.retired_grace = self.retired_grace.saturating_sub(1);
 
         // --- Tray/hotkey event draining ---
 
-        // Drain tray menu events (show/stop-recording/quit) each frame. The
-        // "Stop Recording" item always exists in the menu (tray-icon has no
-        // runtime add/remove), so it's simply a no-op when `self.recording`
-        // is already `None`.
+        // Drain tray menu events (capture/settings/quit) each frame.
+        //
+        // There is deliberately no "Stop Recording" item here any more.
+        // `tray-icon` can't add or remove items at runtime, so it had to sit
+        // in the menu permanently and do nothing whenever no recording was
+        // running — and a recording always has the dock on screen with a
+        // Stop button on it, which is where people actually reach for it.
         while let Ok(event) = self.menu_events.try_recv() {
             if event.id == self.quit_menu_id {
                 std::process::exit(0);
             } else if event.id == self.show_menu_id {
                 self.begin_capture(ctx, frame);
-            } else if event.id == self.stop_recording_menu_id {
-                self.stop_recording();
             } else if event.id == self.settings_menu_id {
                 let mut draft = self.config.clone();
                 // Reflect actual registry state rather than trusting the
@@ -804,10 +890,30 @@ impl eframe::App for OverlayApp {
             self.begin_capture(ctx, frame);
         }
 
+        // Advance any countdown before the dock is rendered, so the pass
+        // that starts a recording also shows the dock for it.
+        self.poll_pending_recording();
+
         // --- Always-on sub-windows ---
         self.render_pins(ctx);
         self.render_settings_window(ctx);
         self.render_recording_dock(ctx);
+
+        let dock_open = self.recording.is_some() || self.recording_finished.is_some();
+        // A countdown has no dock yet, but still needs passes to tick the
+        // number down and to notice the worker finishing.
+        let counting_down = self.pending_recording.is_some();
+
+        // Release textures retired earlier, once the grace period has fully
+        // elapsed — meaning no paint list still in flight anywhere (this
+        // window, a pin, the dock, Settings) can name their ids. Deliberately
+        // not conditioned on the overlay being hidden or on pins/dock being
+        // closed: that older rule both freed too early on the pass a pin
+        // closed and never freed at all while a pin stayed open. See
+        // `retired_grace` for the full account.
+        if self.retired_grace == 0 && !self.retired_textures.is_empty() {
+            self.retired_textures.clear();
+        }
 
         // --- Recording frame sampling ---
 
@@ -816,7 +922,13 @@ impl eframe::App for OverlayApp {
         // recording rather than `self.frozen` (which only updates when the
         // overlay itself is shown, and a recording keeps running with the
         // overlay hidden).
-        if let (Some(recorder), Some(captures)) = (&mut self.recording, &self.recording_captures) {
+        //
+        // Gated on `is_due` so a pass that the frame-rate throttle is only
+        // going to discard doesn't lock all four capture slots and pull
+        // their contents out first.
+        if let (Some(recorder), Some(captures)) = (&mut self.recording, &self.recording_captures)
+            && recorder.is_due()
+        {
             let live_frames: Vec<Option<SharedFrame>> = captures
                 .iter()
                 .map(|c| c.slot.lock().ok().and_then(|guard| guard.clone()))
@@ -840,22 +952,47 @@ impl eframe::App for OverlayApp {
         //
         // Pins and the Settings window are `show_viewport_immediate` children
         // rendered from this function, so they only get repainted when the
-        // parent does and have to keep us awake while they're open. The dock
-        // needs the tight interval both for its buttons and so the recording
-        // sampling above keeps up with its target frame rate.
-        let dock_open = self.recording.is_some() || self.recording_finished.is_some();
-        let needs_frames = self.visible
-            || dock_open
-            || self.closing_frames_remaining > 0
-            || self.pending_show
-            || !self.pins.is_empty()
-            || self.settings_draft.is_some()
-            // One more pass so the release at the top of this function
-            // actually runs, rather than leaving retired textures held until
-            // whenever the next capture happens to wake us.
-            || !self.retired_textures.is_empty();
-        if needs_frames {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        // parent does and have to keep us awake while they're open.
+        //
+        // How *fast* we need to come back varies a lot, though, and this used
+        // to ask for 16ms flat for all of it. That is far more than most of
+        // these cases want: every pass re-renders and presents this window,
+        // which spans the entire virtual desktop, so a single pinned
+        // screenshot — a static image the user parked on screen and may leave
+        // there all day — was enough to hold the whole process at 60 Hz
+        // indefinitely. The tiers below ask for the slowest rate each case
+        // actually needs.
+        let interval_ms = if self.visible || self.closing_frames_remaining > 0 || self.pending_show {
+            // Interactive: the user is dragging a selection or drawing.
+            16
+        } else if counting_down {
+            // Fast enough that the number changes on time and the recording
+            // starts promptly once the worker lands.
+            50
+        } else if let Some(recorder) = &self.recording {
+            // Only fast enough to keep the encoder fed. Half the frame
+            // interval, so a pass landing slightly early doesn't push the
+            // next one a whole frame late, and capped so a high configured
+            // frame rate can't drive this below the interactive rate.
+            (recorder.frame_interval().as_millis() as u64 / 2).clamp(8, 33)
+        } else if !self.pins.is_empty() || self.settings_draft.is_some() {
+            // Pins are static images and Settings is an ordinary form; 30 Hz
+            // is well past what either needs to feel responsive, and egui
+            // wakes us on input regardless.
+            33
+        } else if dock_open || !self.retired_textures.is_empty() {
+            // A stopped recording's dock (a frozen timer plus buttons), or
+            // one more pass so the release above actually runs rather than
+            // leaving retired textures held until the next capture happens
+            // to wake us.
+            100
+        } else {
+            // Nothing on screen: request nothing at all and let the event
+            // loop settle into `ControlFlow::Wait`.
+            0
+        };
+        if interval_ms > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
         }
     }
 
@@ -941,7 +1078,7 @@ impl eframe::App for OverlayApp {
             } else {
                 // No frame has arrived from this monitor's capture session
                 // yet (e.g. very first show right after startup, or its
-                // session failed to start — see `capture::start_all`) — fall
+                // session failed to start — see `capture::start_for_rect`) — fall
                 // back to a solid per-monitor tint so the overlay is never
                 // blank.
                 let color = palette[i % palette.len()];
@@ -1814,6 +1951,17 @@ impl OverlayApp {
     /// Recording" item and the dock's Stop button. If finalizing fails there's
     /// nothing to offer, so the whole dock/border is torn down instead.
     fn stop_recording(&mut self) {
+        // Stopping during a countdown means "never mind" — there's no
+        // partial recording worth keeping, so it's an abort, not a stop.
+        if self.pending_recording.is_some() {
+            self.cancel_pending_recording();
+            if let Some(border) = self.recording_border.take() {
+                border.close();
+            }
+            self.recording_rect = None;
+            return;
+        }
+
         let mut finished = None;
         if let Some(recorder) = self.recording.take() {
             let path = recorder.path().to_path_buf();
@@ -1822,10 +1970,13 @@ impl OverlayApp {
                 Err(e) => crate::logging::log_error(format!("Failed to finalize recording: {e}")),
             }
         }
-        // Nothing samples these once the recorder is gone, and dropping them
-        // stops their background threads — the app has to be able to go fully
-        // idle again after a recording, not just after a screenshot.
-        self.recording_captures = None;
+        // Nothing samples these once the recorder is gone. Must be stopped
+        // explicitly, not just dropped — see `MonitorCapture`'s doc comment —
+        // the app has to be able to go fully idle again after a recording,
+        // not just after a screenshot.
+        if let Some(captures) = self.recording_captures.take() {
+            capture::stop_all(captures);
+        }
 
         if let Some(path) = finished {
             if let Some(border) = &self.recording_border {
@@ -1844,13 +1995,16 @@ impl OverlayApp {
     /// Fully dismisses the recording dock: stops first if still recording,
     /// then tears down the border and clears all recording state.
     fn close_recording_dock(&mut self) {
+        self.cancel_pending_recording();
         if self.recording.is_some() {
             self.stop_recording();
         }
         if let Some(border) = self.recording_border.take() {
             border.close();
         }
-        self.recording_captures = None;
+        if let Some(captures) = self.recording_captures.take() {
+            capture::stop_all(captures);
+        }
         self.recording_finished = None;
         self.recording_rect = None;
     }
@@ -1862,32 +2016,167 @@ impl OverlayApp {
     /// first so its timer restarts from zero for the new take; closing a
     /// border that doesn't exist yet is simply a no-op.
     fn start_recording(&mut self, rect: PxRect) {
-        match recording::default_video_path(self.config.video_save_dir.as_deref(), self.config.recording_container) {
-            Ok(path) => match Recorder::start(
-                rect,
-                self.layout.monitors.len(),
-                &path,
-                self.config.recording_fps,
-                self.config.recording_bitrate_mbps,
-                self.config.recording_container,
-            ) {
-                Ok(recorder) => {
-                    // A recording needs a continuous frame source, so this is
-                    // the one place streaming capture sessions get started —
-                    // and they live exactly as long as the recording does, so
-                    // an idle rsnap has none (see `capture`'s module doc).
-                    self.recording_captures = Some(capture::start_all(&self.layout.monitors));
-                    self.recording = Some(recorder);
-                    if let Some(border) = self.recording_border.take() {
-                        border.close();
-                    }
-                    self.recording_border = Some(recording_border::start(rect));
-                    self.recording_finished = None;
-                    self.recording_rect = Some(rect);
+        // Anything already pending or running is replaced, so "record again"
+        // from the dock can't stack two starts on top of each other.
+        self.cancel_pending_recording();
+        if let Some(border) = self.recording_border.take() {
+            border.close();
+        }
+
+        let seconds = self
+            .config
+            .recording_countdown_secs
+            .clamp(config::COUNTDOWN_MIN_SECS, config::COUNTDOWN_MAX_SECS);
+
+        // Up first, before any of the slow work: the whole point is that the
+        // user sees the region outlined and a number ticking down the
+        // instant they click Record.
+        self.recording_border = Some(recording_border::start(
+            rect,
+            recording_border::BorderState::Counting(seconds),
+        ));
+
+        let monitors = self.layout.monitors.clone();
+        let monitor_count = monitors.len();
+        let save_dir = self.config.video_save_dir.clone();
+        let container = self.config.recording_container;
+        let fps = self.config.recording_fps;
+        let bitrate = self.config.recording_bitrate_mbps;
+
+        let worker = std::thread::spawn(move || -> StartupResult {
+            // The two slow halves are independent, so they overlap rather
+            // than running back to back. Bringing up the capture sessions
+            // means a Direct3D device and a WGC session per monitor in the
+            // region (see `capture::start_for_rect`); building the encoder
+            // means creating the output file and negotiating an H.264
+            // pipeline through Media Foundation. Neither needs anything from
+            // the other.
+            let session_monitors = monitors.clone();
+            let sessions = std::thread::spawn(move || capture::start_for_rect(&session_monitors, rect));
+
+            let path = recording::default_video_path(save_dir.as_deref(), container)
+                .map_err(|e| format!("Failed to determine recording output path: {e}"));
+            let recorder = path.and_then(|path| {
+                Recorder::start(rect, monitor_count, &path, fps, bitrate, container)
+                    .map_err(|e| format!("Failed to start recording: {e}"))
+            });
+
+            // Joined on every path: the sessions are already coming up on
+            // their own threads, and abandoning them would leave those
+            // running with nothing left to stop them (see `MonitorCapture`).
+            let captures = sessions
+                .join()
+                .map_err(|_| "capture session startup panicked".to_owned());
+
+            match (recorder, captures) {
+                (Ok(recorder), Ok(captures)) => Ok((recorder, captures)),
+                (Err(e), Ok(captures)) => {
+                    capture::stop_all(captures);
+                    Err(e)
                 }
-                Err(e) => crate::logging::log_error(format!("Failed to start recording: {e}")),
-            },
-            Err(e) => crate::logging::log_error(format!("Failed to determine recording output path: {e}")),
+                (Ok(recorder), Err(e)) => {
+                    discard_recording(recorder);
+                    Err(e)
+                }
+                (Err(e), Err(_)) => Err(e),
+            }
+        });
+
+        self.pending_recording = Some(PendingRecording {
+            rect,
+            starts_at: Instant::now() + std::time::Duration::from_secs(seconds as u64),
+            last_shown: seconds,
+            worker: Some(worker),
+        });
+        self.recording_finished = None;
+        self.recording_rect = Some(rect);
+    }
+
+    /// Advances a countdown in progress: ticks the number the border shows,
+    /// and installs the recording once both the countdown and the startup
+    /// work have finished. Called every `logic()` pass.
+    fn poll_pending_recording(&mut self) {
+        let Some(mut pending) = self.pending_recording.take() else {
+            return;
+        };
+
+        if self.recording_border.as_ref().is_some_and(|b| b.cancel_requested()) {
+            self.pending_recording = Some(pending);
+            self.cancel_pending_recording();
+            if let Some(border) = self.recording_border.take() {
+                border.close();
+            }
+            self.recording_rect = None;
+            return;
+        }
+
+        let remaining = pending.starts_at.saturating_duration_since(Instant::now());
+        // Ceil, so the badge shows "3" for the whole first second rather
+        // than flicking to "2" immediately, and never shows a bare "0".
+        let shown = (remaining.as_secs_f32().ceil() as u32).max(1);
+        if shown != pending.last_shown {
+            pending.last_shown = shown;
+            if let Some(border) = &self.recording_border {
+                border.set_state(recording_border::BorderState::Counting(shown));
+            }
+        }
+
+        // Not `join()` — that would block the UI thread if the startup work
+        // is somehow still going when the countdown ends. Leaving it pending
+        // for another pass just means the badge sits on "1" a moment longer.
+        // Recording begins only once both halves are done: the countdown has
+        // run out *and* the worker has landed.
+        let still_waiting = !remaining.is_zero() || !pending.worker.as_ref().is_some_and(|w| w.is_finished());
+        if still_waiting {
+            self.pending_recording = Some(pending);
+            return;
+        }
+
+        let result = match pending.worker.take().map(|w| w.join()) {
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err("recording startup panicked".to_owned()),
+            None => return,
+        };
+
+        match result {
+            Ok((mut recorder, captures)) => {
+                // The recording is live as of now — not as of whenever the
+                // encoder happened to finish being built, and not counting
+                // the countdown.
+                recorder.mark_live();
+                self.recording_captures = Some(captures);
+                self.recording = Some(recorder);
+                if let Some(border) = &self.recording_border {
+                    border.set_state(recording_border::BorderState::Recording);
+                }
+                self.recording_rect = Some(pending.rect);
+            }
+            Err(e) => {
+                crate::logging::log_error(e);
+                if let Some(border) = self.recording_border.take() {
+                    border.close();
+                }
+                self.recording_rect = None;
+            }
+        }
+    }
+
+    /// Abandons a countdown that hasn't become a recording yet, throwing
+    /// away whatever the worker managed to build. Leaves the border alone —
+    /// callers decide whether it's being torn down or reused for a fresh
+    /// start.
+    fn cancel_pending_recording(&mut self) {
+        let Some(mut pending) = self.pending_recording.take() else {
+            return;
+        };
+        // Blocking here is deliberate. The worker is mid-flight and owns an
+        // encoder and a set of capture threads; dropping the handle would
+        // detach it and leave both running with nothing able to stop them.
+        // It's bounded by how long startup takes, which is the wait the
+        // countdown was covering anyway.
+        if let Some(Ok(Ok((recorder, captures)))) = pending.worker.take().map(|w| w.join()) {
+            discard_recording(recorder);
+            capture::stop_all(captures);
         }
     }
 
@@ -2149,7 +2438,7 @@ impl OverlayApp {
             // ago in this same pass, so the handle is retired rather than
             // dropped here. See `retired_textures`.
             if let Some(tex) = self.pins.remove(i).texture {
-                self.retired_textures.push(tex);
+                self.retire(tex);
             }
         }
     }
@@ -2402,6 +2691,16 @@ impl OverlayApp {
                                         egui::DragValue::new(&mut draft.recording_bitrate_mbps)
                                             .range(2..=50)
                                             .suffix(" Mbps"),
+                                    );
+                                });
+                                settings_row(ui, "Countdown", |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.recording_countdown_secs)
+                                            .range(config::COUNTDOWN_MIN_SECS..=config::COUNTDOWN_MAX_SECS)
+                                            .suffix(" s"),
+                                    )
+                                    .on_hover_text(
+                                        "Shown over the region before recording starts. Click it or press Escape to cancel.",
                                     );
                                 });
                             });
@@ -2701,6 +3000,25 @@ fn toolbar_toggle_button(ui: &mut egui::Ui, tex: &egui::TextureHandle, tooltip: 
 /// literal hole in one filled rect). Shared by the selection spotlight and
 /// the window-hover preview, which both need the exact same "portal through
 /// the dimming" treatment around a rect.
+/// Closes out a recording that is being thrown away rather than kept —
+/// a cancelled countdown, or a startup where one half succeeded and the
+/// other didn't.
+///
+/// The encoder still has to be finalized rather than just dropped: it owns a
+/// transcode worker thread and an open output file, and `Recorder::stop` is
+/// what winds both down. Only then is there a complete file to delete.
+fn discard_recording(recorder: Recorder) {
+    let path = recorder.path().to_path_buf();
+    if let Err(e) = recorder.stop() {
+        crate::logging::log_error(format!("Failed to finalize a discarded recording: {e}"));
+    }
+    if let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::logging::log_error(format!("Failed to remove discarded recording {}: {e}", path.display()));
+    }
+}
+
 fn paint_dim_with_hole(painter: &egui::Painter, full_rect: egui::Rect, hole: egui::Rect, dim_color: egui::Color32) {
     // Top strip (full width, above the hole).
     painter.rect_filled(

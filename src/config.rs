@@ -223,7 +223,26 @@ pub struct Config {
     pub recording_bitrate_mbps: u32,
     /// Container format for new recordings.
     pub recording_container: RecordingContainer,
+    /// Seconds of countdown shown over the region before a recording
+    /// actually begins, clamped to [`COUNTDOWN_MIN_SECS`]..=
+    /// [`COUNTDOWN_MAX_SECS`] when read.
+    ///
+    /// This is not only a courtesy to the user. Starting a recording means
+    /// building a Media Foundation encoder and a Windows Graphics Capture
+    /// session per monitor, which together take long enough to be felt as a
+    /// lag between clicking Record and anything happening. The countdown
+    /// gives that work somewhere to hide: the region outline appears
+    /// immediately, the work runs on a worker thread underneath it, and by
+    /// the time the count reaches zero it has almost always finished. Hence
+    /// the non-zero minimum — a countdown short enough to skip would put the
+    /// wait back on screen.
+    pub recording_countdown_secs: u32,
 }
+
+/// Shortest countdown that still reliably covers recording startup.
+pub const COUNTDOWN_MIN_SECS: u32 = 3;
+/// Longest countdown offered — past this it's just waiting.
+pub const COUNTDOWN_MAX_SECS: u32 = 10;
 
 impl Default for Config {
     fn default() -> Self {
@@ -257,6 +276,7 @@ impl Default for Config {
             recording_fps: 30,
             recording_bitrate_mbps: 15,
             recording_container: RecordingContainer::Mp4,
+            recording_countdown_secs: COUNTDOWN_MIN_SECS,
         }
     }
 }
